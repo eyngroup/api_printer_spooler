@@ -32,7 +32,7 @@ from handy.updater import UpdateError, UpdateInfo, check_latest, download_and_st
 from handy.version import __version__
 from server.handlers import monitor_push
 from server.handlers.document_handler import fiscal_operation_in_progress
-from server.handlers.job_store import backup_db, restore_db
+from server.handlers.job_store import backup_db, force_fail_job, list_open_jobs, restore_db
 from server.config_loader import (
     CONFIG_SCHEMA,
     VALID_BARCODE_TYPES,
@@ -190,6 +190,33 @@ def log_line_level(line: str) -> str:
         if f"| {level} |" in line or f" {level} " in line:
             return level
     return "DEFAULT"
+
+
+OPEN_JOB_COLUMNS = ("Documento", "Tipo", "Estado", "Contador previo", "Actualizado", "Error")  # columnas de la tabla
+MANUAL_FAIL_REASON = "Marcado como fallido manualmente desde la ventana"  # motivo guardado al marcar un trabajo
+
+
+def format_open_job_row(job: dict[str, Any]) -> tuple[str, str, str, str, str, str]:
+    """
+    Convierte un trabajo abierto del job store en la fila de texto de la tabla (valores None quedan vacíos).
+    Args:
+        job: Diccionario devuelto por job_store.list_open_jobs
+    Returns:
+        tuple: Documento, Tipo, Estado, Contador previo, Actualizado y Error
+    """
+    keys = ("document_id", "operation_type", "status", "counter_before", "updated_at", "error_message")
+    return tuple("" if job.get(key) is None else str(job[key]) for key in keys)  # type: ignore[return-value]
+
+
+def open_job_key(row_values: tuple[Any, ...] | list[Any]) -> tuple[str, str]:
+    """
+    Extrae la clave de idempotencia (document_id, operation_type) de una fila de la tabla.
+    Args:
+        row_values: Valores de la fila (Documento, Tipo, ...)
+    Returns:
+        tuple[str, str]: document_id y operation_type
+    """
+    return str(row_values[0]), str(row_values[1])
 
 
 def window_geometry(screen_width: int, screen_height: int, width: int, height: int) -> str:
@@ -799,6 +826,9 @@ class MainWindow:
             bootstyle="warning-outline",
         ).pack(side=tbc.LEFT)
 
+        # --- Trabajos de impresión abiertos ---
+        self._build_open_jobs_box(parent)
+
         # --- Guardar ---
         save_row = tb.Frame(parent)
         save_row.pack(fill=tbc.X, padx=10, pady=15)
@@ -808,6 +838,80 @@ class MainWindow:
             command=self._save_server_config,
             bootstyle="success",
         ).pack(side=tbc.LEFT)
+
+    def _build_open_jobs_box(self, parent) -> None:
+        """
+        Sección de la pestaña Servidor con los trabajos de impresión no completados y los botones
+        "Actualizar" y "Marcar como fallido". La pestaña ya está protegida por el código de seguridad.
+        Args:
+            parent: Contenedor de la pestaña
+        """
+        box = tb.LabelFrame(parent, text="Trabajos de impresión abiertos", padding=10)
+        box.pack(fill=tbc.X, padx=10, pady=10)
+        tb.Label(
+            box,
+            text="Trabajos que no se completaron (en proceso, desconocidos o fallidos). Un trabajo atascado en "
+            "'processing' o 'unknown' se puede marcar como fallido para que Odoo reintente.",
+            wraplength=800,
+        ).pack(anchor=tbc.W, pady=(0, 6))
+        self.open_jobs_tree = tb.Treeview(box, columns=OPEN_JOB_COLUMNS, show="headings", height=6, selectmode="browse")
+        for column in OPEN_JOB_COLUMNS:
+            self.open_jobs_tree.heading(column, text=column)
+            self.open_jobs_tree.column(column, width=120 if column != "Error" else 260, anchor=tbc.W)
+        self.open_jobs_tree.pack(fill=tbc.X, pady=(0, 6))
+        row = tb.Frame(box)
+        row.pack(fill=tbc.X)
+        tb.Button(row, text="Actualizar", command=self._on_refresh_open_jobs, bootstyle="info-outline").pack(
+            side=tbc.LEFT, padx=(0, 10)
+        )
+        tb.Button(row, text="Marcar como fallido", command=self._on_force_fail_job, bootstyle="danger-outline").pack(
+            side=tbc.LEFT
+        )
+        self._on_refresh_open_jobs()
+
+    def _on_refresh_open_jobs(self) -> None:
+        """Recarga la tabla de trabajos abiertos desde el job store; un error se informa sin romper la ventana."""
+        try:
+            jobs = list_open_jobs()
+        except Exception as e:  # noqa: BLE001 - un fallo de la base se informa al operador sin romper la ventana
+            logger.error("Error al listar trabajos abiertos: %s", str(e))
+            Messagebox.show_error(f"Error al listar trabajos abiertos:\n{e}", "Trabajos de impresión")
+            return
+        self.open_jobs_tree.delete(*self.open_jobs_tree.get_children())
+        for job in jobs:
+            self.open_jobs_tree.insert("", tbc.END, values=format_open_job_row(job))
+
+    def _on_force_fail_job(self) -> None:
+        """
+        Marca como fallido el trabajo seleccionado tras confirmar con el operador. Solo aplica a trabajos en
+        'processing' o 'unknown'; nunca a completados.
+        """
+        selection = self.open_jobs_tree.selection()
+        if not selection:
+            Messagebox.show_info("Seleccione un trabajo de la lista.", "Trabajos de impresión")
+            return
+        document_id, operation_type = open_job_key(self.open_jobs_tree.item(selection[0], "values"))
+        try:
+            confirm = Messagebox.yesno(
+                f"Documento: {document_id} ({operation_type})\n\n"
+                "El reintento de Odoo imprimirá un documento NUEVO. Confirme que verificó en la máquina que este "
+                "documento NO se emitió (o que quedó anulado) antes de continuar.",
+                "Marcar como fallido",
+                buttons=["Cancelar:secondary", "Marcar fallido:danger"],
+            )
+            if confirm != "Marcar fallido":
+                return
+            if not force_fail_job(document_id, operation_type, MANUAL_FAIL_REASON):
+                Messagebox.show_info(
+                    "El trabajo no está en proceso ni desconocido (ya cambió de estado); no se modificó.",
+                    "Trabajos de impresión",
+                )
+            else:
+                logger.warning("Trabajo %s/%s marcado como fallido manualmente", document_id, operation_type)
+        except Exception as e:  # noqa: BLE001 - un fallo de la base se informa al operador sin romper la ventana
+            logger.error("Error al marcar el trabajo como fallido: %s", str(e))
+            Messagebox.show_error(f"Error al marcar el trabajo como fallido:\n{e}", "Trabajos de impresión")
+        self._on_refresh_open_jobs()
 
     def _build_monitor_push_box(self, parent, config: dict[str, Any]) -> None:
         """

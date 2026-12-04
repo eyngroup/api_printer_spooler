@@ -327,7 +327,19 @@ trabajo `unknown` o un huérfano, se lee el contador actual (`after`) y se decid
 - Cualquier otro caso (sin lectura, saltos, documentos intermedios, valores no numéricos): resultado `unknown`.
   **Ante la duda nunca se reimprime**; se responde "Resultado desconocido" para verificar en la máquina.
 
+- Un documento **anulado por el driver** (`CANCEL` tras un error a mitad del documento) nunca se concilia como
+  emitido, aunque el contador avance: la máquina imprime "FACTURA ANULADA" y consume ese número. El driver devuelve
+  `cancelled: true`, el trabajo pasa a `failed` con "Documento anulado en la máquina (número N consumido)" y Odoo
+  recibe ese mensaje.
+
 Motivo: con el USB cortado justo después del cierre, la máquina emitió la factura mientras el spooler veía un error.
+
+### Trabajos abiertos en la ventana
+
+La pestaña Servidor (protegida por código de seguridad) lista los trabajos no completados en "Trabajos de impresión
+abiertos". "Marcar como fallido" pasa a `failed` un trabajo en `processing` o `unknown` (nunca uno `completed` ni uno
+ya `failed`), tras confirmar. El reintento de Odoo imprimirá un documento **nuevo**: antes hay que verificar en la
+máquina que el documento original no se emitió o quedó anulado.
 
 **PNP no se concilia todavía**: conserva el comportamiento anterior (ver [Pendientes](#pendientes)). Otros detalles de
 PNP: según el manual (pág. 9), ante un corte de energía la máquina cancela la factura abierta si aún no se había

@@ -165,3 +165,24 @@ def test_clean_log_line_strips_ansi_colors_and_quotes():
     assert main_window.log_line_level(main_window.clean_log_line(raw)) == "INFO"
     assert main_window.log_line_level("2026-11-18 18:40:41 | CRITICAL | sin puerto\n") == "CRITICAL"
     assert main_window.log_line_level("  continuación de un traceback\n") == "DEFAULT"
+
+
+def test_format_open_job_row_blanks_missing_values():
+    """La fila de la tabla de trabajos abiertos sigue el orden de las columnas y deja vacíos los None."""
+    job = {
+        "document_id": "INV-1",
+        "operation_type": "invoice",
+        "status": "unknown",
+        "counter_before": None,
+        "updated_at": "2026-12-03T10:00:00",
+        "error_message": None,
+    }
+    row = main_window.format_open_job_row(job)
+    assert row == ("INV-1", "invoice", "unknown", "", "2026-12-03T10:00:00", "")
+    assert len(row) == len(main_window.OPEN_JOB_COLUMNS)
+
+
+def test_open_job_key_reads_document_and_type():
+    """La clave de idempotencia sale de las dos primeras columnas, aunque Tk devuelva números como int."""
+    assert main_window.open_job_key(("INV-1", "invoice", "unknown")) == ("INV-1", "invoice")
+    assert main_window.open_job_key([1384, "invoice"]) == ("1384", "invoice")
