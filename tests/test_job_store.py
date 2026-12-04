@@ -282,3 +282,61 @@ def test_completed_since_counts_matching_jobs():
     assert job_store.completed_since("invoice", since, "X") == 2  # A y B
     assert job_store.completed_since("invoice", since, "A") == 1  # excluye A
     assert job_store.completed_since("credit", since, "X") == 1
+
+
+def test_list_open_jobs_excludes_completed_newest_first():
+    """list_open_jobs devuelve processing/unknown/failed, el más reciente primero, y omite los completados."""
+    job_store.acquire_job("DONE", "invoice")
+    job_store.complete_job("DONE", "invoice", {"status": True})
+    job_store.acquire_job("OLD", "invoice")
+    job_store.mark_unknown("OLD", "invoice", "sin respuesta")
+    job_store.acquire_job("NEW", "credit")
+    job_store.set_counter_before("NEW", "credit", "00000010")
+    with job_store._connect() as conn:  # fechas fijas para un orden determinista
+        conn.execute("UPDATE print_jobs SET updated_at='2026-12-01T10:00:00' WHERE document_id='OLD'")
+        conn.execute("UPDATE print_jobs SET updated_at='2026-12-02T10:00:00' WHERE document_id='NEW'")
+
+    jobs = job_store.list_open_jobs()
+    assert [j["document_id"] for j in jobs] == ["NEW", "OLD"]
+    assert jobs[0]["status"] == "processing"
+    assert jobs[0]["counter_before"] == "00000010"
+    assert jobs[1]["error_message"] == "sin respuesta"
+    assert set(jobs[0]) == {
+        "document_id",
+        "operation_type",
+        "status",
+        "counter_before",
+        "error_message",
+        "created_at",
+        "updated_at",
+    }
+
+
+@pytest.mark.parametrize("setup", ["processing", "unknown"])
+def test_force_fail_job_marks_stuck_jobs_failed(setup: str):
+    """processing y unknown pasan a failed con el motivo, y el reintento queda autorizado."""
+    job_store.acquire_job("INV-9", "invoice")
+    if setup == "unknown":
+        job_store.mark_unknown("INV-9", "invoice", "incierto")
+    assert job_store.force_fail_job("INV-9", "invoice", "manual") is True
+    job = job_store.get_job("INV-9", "invoice")
+    assert job["status"] == "failed"
+    assert job["error_message"] == "manual"
+    assert job["response"] is None
+    assert job_store.acquire_job("INV-9", "invoice")[0] == "retry"
+
+
+def test_force_fail_job_refuses_completed_failed_and_missing():
+    """Nunca modifica un trabajo completado ni uno ya fallido; un trabajo inexistente devuelve False."""
+    job_store.acquire_job("INV-C", "invoice")
+    job_store.complete_job("INV-C", "invoice", {"status": True})
+    assert job_store.force_fail_job("INV-C", "invoice", "manual") is False
+    assert job_store.get_job("INV-C", "invoice")["status"] == "completed"
+    assert job_store.get_job("INV-C", "invoice")["response"] == {"status": True}
+
+    job_store.acquire_job("INV-F", "invoice")
+    job_store.fail_job("INV-F", "invoice", "original")
+    assert job_store.force_fail_job("INV-F", "invoice", "manual") is False
+    assert job_store.get_job("INV-F", "invoice")["error_message"] == "original"
+
+    assert job_store.force_fail_job("NOPE", "invoice", "manual") is False

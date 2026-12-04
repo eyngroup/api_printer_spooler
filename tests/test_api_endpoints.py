@@ -817,3 +817,49 @@ def test_dashboard_renders_new_cards(app_client):
     for element_id in ("serverMode", "matrixName", "ticketPort", "fiscalStatus", "requestsChart", "fiscalMonitor"):
         assert f'id="{element_id}"' in html
     assert "Configuración Actual" not in html
+
+
+# --- Documento anulado por el driver (CANCEL) ---
+
+
+def test_cancelled_document_fails_and_is_never_reconciled(app_client, sample_invoice_payload, machine, monkeypatch):
+    """El driver anuló el documento (consumió el 998): falla con el número, y aunque el contador avanzó no se concilia."""
+    printer = MagicMock()
+    printer.print_document.side_effect = lambda data: (
+        setattr(machine, "value", "00000998")
+        or {"status": False, "message": "ítem rechazado", "data": None, "cancelled": True}
+    )
+    printer.read_last_document_number.side_effect = lambda op: machine.value
+    _use_printer(monkeypatch, printer)
+    from server.handlers import document_handler
+
+    reconciled = []
+    monkeypatch.setattr(document_handler, "_reconcile_failed_print", lambda *a, **k: reconciled.append(a))
+
+    resp = app_client.post("/api/printers", json=sample_invoice_payload)
+    body = resp.get_json()
+    assert resp.status_code == 400
+    assert body["status"] is False
+    assert "anulado" in body["message"]
+    assert "00000998" in body["message"]
+    assert reconciled == []
+    assert _job_status("TEST-0099") == "failed"
+    job = job_store.get_job("TEST-0099", "invoice")
+    assert "anulado" in job["error_message"]
+
+
+def test_cancelled_document_without_readable_counter_omits_number(
+    app_client, sample_invoice_payload, machine, monkeypatch
+):
+    """Si no se puede leer el contador, el mensaje no lleva número pero el trabajo igual queda fallido."""
+    printer = MagicMock()
+    printer.print_document.return_value = {"status": False, "message": "x", "data": None, "cancelled": True}
+    printer.read_last_document_number.return_value = None
+    _use_printer(monkeypatch, printer)
+    machine.value = None
+
+    resp = app_client.post("/api/printers", json=sample_invoice_payload)
+    body = resp.get_json()
+    assert resp.status_code == 400
+    assert body["message"] == "Documento anulado en la máquina"
+    assert _job_status("TEST-0099") == "failed"

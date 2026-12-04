@@ -286,6 +286,27 @@ def _fail_job_safely(document_id: str, operation_type: str, error_message: str) 
         logger.critical("No se pudo registrar como fallido el trabajo %s/%s: %s", document_id, operation_type, e)
 
 
+def _annulled_message(printer_type: str, fiscal_config: dict[str, Any], invoice: Any) -> str:
+    """
+    Arma el mensaje de un documento anulado por el driver, con el número consumido si se puede leer.
+    Args:
+        printer_type: Nombre del driver fiscal en minúsculas
+        fiscal_config: Configuración de la impresora fiscal
+        invoice: Documento validado (operation_type)
+    Returns:
+        str: "Documento anulado en la máquina" y, si se leyó, " (número N consumido)"
+    """
+    message = "Documento anulado en la máquina"
+    try:
+        number = PrinterManager.read_last_document_number(printer_type, fiscal_config, invoice.operation_type)
+    except Exception as e:  # noqa: BLE001 - la lectura es informativa y jamás debe romper la respuesta
+        logger.warning("No se pudo leer el número consumido por el documento anulado: %s", e)
+        number = None
+    if number:
+        message += f" (número {number} consumido)"
+    return message
+
+
 UNKNOWN_RESULT_MESSAGE = "No se pudo verificar si el documento se emitió; verifíquelo en la máquina antes de reintentar"
 
 
@@ -632,6 +653,18 @@ def handle_documents(proxy_handler: Any | None = None) -> tuple[Response, int]:
                     _complete_job_safely(invoice.document_number, invoice.operation_type, failure_payload)
                     logger.error("Documento %s impreso sin número fiscal: %s", invoice.document_number, error_msg)
                     return jsonify(failure_payload), HTTP_BAD_REQUEST
+
+                if result.get("cancelled"):
+                    # El driver envió CANCEL: la máquina imprimió "DOCUMENTO ANULADO" y consumió un número fiscal.
+                    # Nunca se concilia como emitido (el contador avanzó por el documento anulado).
+                    annulled_msg = _annulled_message(printer_type, fiscal_config, invoice)
+                    logger.error("Documento %s: %s", invoice.document_number, annulled_msg)
+                    _fail_job_safely(invoice.document_number, invoice.operation_type, annulled_msg)
+                    return error_response(
+                        annulled_msg,
+                        data=_fill_status_from_printer(printer, result.get("data")),
+                        state="Documento anulado",
+                    )
 
                 if counter_before is not None:
                     # El driver reportó falla (p. ej. USB cortado tras el cierre): se verifica en la máquina

@@ -326,6 +326,46 @@ def get_job(document_id: str, operation_type: str) -> dict[str, Any] | None:
     return job
 
 
+def list_open_jobs() -> list[dict[str, Any]]:
+    """
+    Lista los trabajos no completados (processing, unknown, failed), del más reciente al más antiguo.
+    Returns:
+        list[dict]: document_id, operation_type, status, counter_before, error_message, created_at y updated_at
+    """
+    with _lock, _connect() as conn:
+        rows = conn.execute(
+            "SELECT document_id, operation_type, status, counter_before, error_message, created_at, updated_at"
+            " FROM print_jobs WHERE status<>'completed' ORDER BY updated_at DESC, id DESC"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def force_fail_job(document_id: str, operation_type: str, reason: str) -> bool:
+    """
+    Marca como 'failed' un trabajo atascado en 'processing' o 'unknown' (acción manual del operador).
+    Nunca toca un trabajo 'completed' ni uno ya 'failed'. El próximo reintento de Odoo imprimirá un documento nuevo.
+    Args:
+        document_id: Clave de idempotencia del documento
+        operation_type: Tipo de operación
+        reason: Motivo que queda en error_message
+    Returns:
+        bool: True si el trabajo estaba en 'processing' o 'unknown' y pasó a 'failed'
+    """
+    now = _now_iso()
+    with _lock, _connect() as conn:
+        cursor = conn.execute(
+            "UPDATE print_jobs SET status='failed', response=NULL, error_message=?, updated_at=?"
+            " WHERE document_id=? AND operation_type=? AND status IN ('processing', 'unknown')",
+            (reason, now, document_id, operation_type),
+        )
+    changed = cursor.rowcount == 1
+    if changed:
+        logger.warning(
+            "Job store: trabajo %s/%s marcado como fallido manualmente — %s", document_id, operation_type, reason
+        )
+    return changed
+
+
 def completed_since(operation_type: str, since_iso: str, exclude_document_id: str) -> int:
     """
     Cuenta los trabajos completados del mismo tipo desde una fecha, excluyendo un documento.

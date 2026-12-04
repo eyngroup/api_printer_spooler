@@ -236,3 +236,57 @@ def test_model_reported_with_dash_uses_the_hka_80_tables(printer: TfhkaPrinter):
     assert printer.max_char_config.get(printer._model_key(printer.max_char_config)) is printer.max_char_config["HKA_80"]
     printer._model = "PP9-PLUS"  # clave con guion en las tablas: debe seguir encontrándose
     assert printer._model_key(printer.max_char_config) == "PP9-PLUS"
+
+
+# --- Documento anulado por el driver (CANCEL) ---
+
+
+def _ready_printer(printer: TfhkaPrinter, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deja la impresora lista (estado 96/64) y sin pasos de impresión reales, salvo los que cada test reemplace."""
+    ready = {"status_code": 96, "error_code": 64, "status": "Lista", "error": "Sin error"}
+    monkeypatch.setattr(printer, "get_printer_status", lambda: ready)
+    for step in ("_process_customer_data", "_process_items", "_process_footer", "_process_payments"):
+        monkeypatch.setattr(printer, step, lambda *args, **kwargs: None)
+
+
+def test_print_document_reports_cancelled_after_cancel_command(printer: TfhkaPrinter, monkeypatch: pytest.MonkeyPatch):
+    """Un comando rechazado a mitad del documento envía CANCEL: la falla se reporta con cancelled=True."""
+    _ready_printer(printer, monkeypatch)
+    original = printer._printer.send_cmd
+    printer._printer.send_cmd = lambda command, retries=3: False if command == "REJECTED" else original(command)
+
+    def failing_items(*args, **kwargs):
+        assert printer.send_command("REJECTED") is False  # la máquina rechaza y el driver envía CANCEL
+        raise RuntimeError("ítem rechazado")
+
+    monkeypatch.setattr(printer, "_process_items", failing_items)
+
+    result = printer.print_document({"operation_type": "invoice"})
+    assert result["status"] is False
+    assert result["cancelled"] is True
+    assert "printed" not in result
+    assert HKAcmd.CANCEL in printer._printer.sent
+
+
+def test_print_document_failure_without_cancel_is_not_marked(printer: TfhkaPrinter, monkeypatch: pytest.MonkeyPatch):
+    """Una falla sin CANCEL no se marca, y la marca de un documento anterior no se arrastra al siguiente."""
+    _ready_printer(printer, monkeypatch)
+    printer._cancel_sent = True  # documento anterior anulado
+
+    def failing_items(*args, **kwargs):
+        raise RuntimeError("falla sin cancelar")
+
+    monkeypatch.setattr(printer, "_process_items", failing_items)
+    result = printer.print_document({"operation_type": "invoice"})
+    assert result["status"] is False
+    assert "cancelled" not in result
+
+
+def test_check_status_cancel_marks_cancel_sent(printer: TfhkaPrinter, monkeypatch: pytest.MonkeyPatch):
+    """check_status con la máquina en error también envía CANCEL y lo registra."""
+    printer._cancel_sent = False
+    monkeypatch.setattr(
+        printer._printer, "get_status", lambda: {"status_code": 0, "error_code": 1, "status": "x", "error": "y"}, raising=False
+    )
+    assert printer.check_status() is False
+    assert printer._cancel_sent is True

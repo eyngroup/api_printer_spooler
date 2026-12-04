@@ -76,6 +76,9 @@ class TfhkaPrinter(FiscalPrinterMixin, BasePrinter):
         self._flag_43 = None  # Se activa el codigo
         self._flag_50 = None  # Estado de IGTF
         self._printed_total: float | None = None  # Total impreso con IGTF (campo 2 de S2 antes del cierre)
+        # True si durante el documento en curso se envió CANCEL: la máquina imprime "FACTURA ANULADA" y consume
+        # un número fiscal, por lo que ese documento nunca debe darse por emitido.
+        self._cancel_sent = False
 
         self._initialize_printer()
         if not self.connect():
@@ -344,6 +347,7 @@ class TfhkaPrinter(FiscalPrinterMixin, BasePrinter):
                     status["error"],
                 )
                 self._printer.send_cmd(HKAcmd.CANCEL)
+                self._cancel_sent = True
                 logger.info("Comando de cancelación enviado")
 
             return result
@@ -362,6 +366,7 @@ class TfhkaPrinter(FiscalPrinterMixin, BasePrinter):
             if status["status_code"] != 96 or status["error_code"] != 64:
                 logger.error("Estado: %s || Error: %s", status["status"], status["error"])
                 self._printer.send_cmd(HKAcmd.CANCEL)
+                self._cancel_sent = True
                 logger.info("Comando de cancelación enviado")
                 return False
 
@@ -398,6 +403,19 @@ class TfhkaPrinter(FiscalPrinterMixin, BasePrinter):
             logger.error("Error al generar reporte Z: %s", str(e))
             return False
 
+    def _mark_cancelled(self, result: dict[str, Any]) -> dict[str, Any]:
+        """
+        Agrega "cancelled": True a un resultado fallido si durante el documento se envió CANCEL.
+        No altera la semántica de "printed" ni los resultados exitosos.
+        Args:
+            result: Resultado de la impresión
+        Returns:
+            dict[str, Any]: El mismo resultado, marcado como anulado cuando corresponde
+        """
+        if not result.get("status", False) and getattr(self, "_cancel_sent", False):
+            result["cancelled"] = True
+        return result
+
     def print_document(self, data: dict[str, Any]) -> dict[str, Any]:
         """
         Imprime un documento fiscal
@@ -407,6 +425,7 @@ class TfhkaPrinter(FiscalPrinterMixin, BasePrinter):
             Dict[str, Any]: Resultado de la impresión
         """
         logger.debug("Procesando documento")
+        self._cancel_sent = False  # Instancia singleton: no arrastrar la anulación del documento anterior
         status = self.get_printer_status()
         message_info = f"Estado: {status['status']} | {status['error']}"
         if status["error_code"] in [114, 137]:
@@ -453,10 +472,10 @@ class TfhkaPrinter(FiscalPrinterMixin, BasePrinter):
             self._process_items(data, operation_type)  # Procesar ítems
             self._process_footer(data, operation_type)  # Procesar pie de página
             self._process_payments(data, operation_type)  # Procesar pagos
-            return self._process_send_data(operation_type)  # Procesar envio de datos
+            return self._mark_cancelled(self._process_send_data(operation_type))  # Procesar envio de datos
         except Exception as e:
             message_error = f"Falla durante la impresión del documento de tipo: {operation_type} [{str(e)}]"
-            return {"status": False, "message": message_error, "data": None}
+            return self._mark_cancelled({"status": False, "message": message_error, "data": None})
 
     def _process_customer_data(self, data: dict[str, Any], operation_type: str) -> None:
         """Procesa y envía los datos del cliente a la impresora."""
